@@ -1,0 +1,252 @@
+name: localforge
+
+services:
+  postgres-platform:
+    image: postgres:18.7-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-localforge}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run scripts/setup.sh to generate .env}
+      POSTGRES_DB: ${POSTGRES_DB:-localforge}
+    command:
+      - "postgres"
+      - "-c"
+      - "shared_buffers=64MB"
+      - "-c"
+      - "max_connections=50"
+    volumes:
+      - pg_platform_data:/var/lib/postgresql
+    networks:
+      - platform
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-localforge} -d $${POSTGRES_DB:-localforge}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  postgres-apps:
+    image: postgres:18.7-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${APPS_DB_USER:-apps_admin}
+      POSTGRES_PASSWORD: ${APPS_DB_PASSWORD:?Run scripts/setup.sh to generate .env}
+      POSTGRES_DB: ${APPS_DB_NAME:-postgres}
+    command:
+      - "postgres"
+      - "-c"
+      - "shared_buffers=64MB"
+      - "-c"
+      - "max_connections=50"
+    volumes:
+      - pg_apps_data:/var/lib/postgresql
+    networks:
+      - apps_db
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-apps_admin} -d $${POSTGRES_DB:-postgres}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  verdaccio:
+    image: verdaccio/verdaccio:6.11.5
+    restart: unless-stopped
+    volumes:
+      - ./verdaccio/config.yaml:/verdaccio/conf/config.yaml:ro
+      - verdaccio_storage:/verdaccio/storage
+    networks:
+      - egress_proxy
+      - egress_internet
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4873/-/ping').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  squid:
+    image: ubuntu/squid:7.2-26.04_stable
+    restart: unless-stopped
+    volumes:
+      - ./squid/squid.conf:/etc/squid/squid.conf:ro
+      - ./squid/allowed-domains.txt:/etc/squid/allowed-domains.txt:ro
+    networks:
+      - egress_proxy
+      - egress_internet
+    healthcheck:
+      # Check kernel socket table directly for TCP port 3128 (0x0C38) since ubuntu/squid rock image omits ss/netstat/bash
+      test: ["CMD-SHELL", "grep -qiE ':0C38 [0-9A-F:]+ 0A ' /proc/net/tcp /proc/net/tcp6"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+  runner:
+    build:
+      context: ..
+      dockerfile: apps/runner/Dockerfile
+    restart: unless-stopped
+    environment:
+      PORT: "4100"
+      RUNNER_TOKEN: ${RUNNER_TOKEN:?Run scripts/setup.sh to generate .env}
+      DOCKER_SOCKET_PATH: /var/run/docker.sock
+      SANDBOX_RUNTIME: ${SANDBOX_RUNTIME:-runsc}
+      SANDBOX_IMAGE: ${SANDBOX_IMAGE:-localforge-sandbox:latest}
+      APP_RUNTIME_IMAGE: ${APP_RUNTIME_IMAGE:-localforge-app-runtime:latest}
+      CADDY_CONTAINER_NAME: ${CADDY_CONTAINER_NAME:-localforge-caddy-1}
+      POSTGRES_APPS_CONTAINER_NAME: ${POSTGRES_APPS_CONTAINER_NAME:-localforge-postgres-apps-1}
+      APPS_DB_ADMIN_URL: ${APPS_DB_ADMIN_URL:?Run scripts/setup.sh to generate .env}
+      SANDBOX_MEMORY_MB: ${SANDBOX_MEMORY_MB:-2048}
+      SANDBOX_CPUS: ${SANDBOX_CPUS:-2}
+      SANDBOX_PIDS_LIMIT: ${SANDBOX_PIDS_LIMIT:-512}
+      SANDBOX_IDLE_MINUTES: ${SANDBOX_IDLE_MINUTES:-15}
+      GIT_BASE_DIR: /var/lib/localforge/git
+      BACKUPS_DIR: /var/lib/localforge/backups
+      ALLOW_UNSAFE_RUNC: ${ALLOW_UNSAFE_RUNC:-false}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - localforge_git:/var/lib/localforge/git
+      - localforge_backups:/var/lib/localforge/backups
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - platform
+      - apps_db
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4100/health').then(r=>process.exit(r.status===200?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+  worker:
+    build:
+      context: ..
+      dockerfile: apps/worker/Dockerfile
+    restart: unless-stopped
+    environment:
+      PORT: "4200"
+      DATABASE_URL: ${DATABASE_URL:?Run scripts/setup.sh to generate .env}
+      APP_ENCRYPTION_KEY: ${APP_ENCRYPTION_KEY:?Run scripts/setup.sh to generate .env}
+      RUNNER_URL: http://runner:4100
+      RUNNER_TOKEN: ${RUNNER_TOKEN:?Run scripts/setup.sh to generate .env}
+      LLM_PROVIDER: ${LLM_PROVIDER:-openai-compatible}
+      LLM_BASE_URL: ${LLM_BASE_URL:-http://host.docker.internal:11434/v1}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL_PLANNER: ${LLM_MODEL_PLANNER:-}
+      LLM_MODEL_CODER: ${LLM_MODEL_CODER:-}
+      LLM_MODEL_SMALL: ${LLM_MODEL_SMALL:-}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      postgres-platform:
+        condition: service_healthy
+      runner:
+        condition: service_started
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
+    networks:
+      - platform
+      - llm_egress
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4200/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  web:
+    build:
+      context: ..
+      dockerfile: apps/web/Dockerfile
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      HOSTNAME: 0.0.0.0
+      APP_URL: ${APP_URL:-http://app.localhost:8080}
+      PREVIEW_DOMAIN: ${PREVIEW_DOMAIN:-preview.localhost}
+      APPS_DOMAIN: ${APPS_DOMAIN:-apps.localhost}
+      DATABASE_URL: ${DATABASE_URL:?Run scripts/setup.sh to generate .env}
+      WORKER_URL: http://worker:4200
+      WORKER_HEALTH_URL: http://worker:4200/health
+      RUNNER_URL: http://runner:4100
+      RUNNER_HEALTH_URL: http://runner:4100/health
+      RUNNER_TOKEN: ${RUNNER_TOKEN:?Run scripts/setup.sh to generate .env}
+      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:?Run scripts/setup.sh to generate .env}
+      APP_ENCRYPTION_KEY: ${APP_ENCRYPTION_KEY:?Run scripts/setup.sh to generate .env}
+    depends_on:
+      postgres-platform:
+        condition: service_healthy
+      worker:
+        condition: service_started
+      runner:
+        condition: service_started
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /app/apps/web/.next/cache
+    networks:
+      - edge
+      - platform
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  caddy:
+    image: caddy:2.11.9-alpine
+    restart: unless-stopped
+    environment:
+      HTTP_PORT: ${HTTP_PORT:-8080}
+      PREVIEW_DOMAIN: ${PREVIEW_DOMAIN:-preview.localhost}
+      APPS_DOMAIN: ${APPS_DOMAIN:-apps.localhost}
+    ports:
+      - "${HTTP_PORT:-8080}:${HTTP_PORT:-8080}"
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      web:
+        condition: service_healthy
+    networks:
+      - edge
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:2020/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+volumes:
+  pg_platform_data:
+  pg_apps_data:
+  verdaccio_storage:
+  localforge_git:
+  localforge_backups:
+  caddy_data:
+  caddy_config:
+
+networks:
+  edge:
+    driver: bridge
+  platform:
+    driver: bridge
+    internal: true
+  apps_db:
+    driver: bridge
+    internal: true
+  egress_proxy:
+    driver: bridge
+    internal: true
+  egress_internet:
+    driver: bridge
+  llm_egress:
+    driver: bridge

@@ -1,0 +1,65 @@
+{
+	auto_https off
+	admin off
+}
+
+# Local-only container health check endpoint (not published on the host)
+http://127.0.0.1:2020 {
+	respond /healthz "ok" 200
+}
+
+http://app.localhost:{$HTTP_PORT:8080}, http://localhost:{$HTTP_PORT:8080} {
+	# Explicitly reject any request originating from sandbox or published app networks
+	@from_isolated remote_ip 10.200.0.0/16 10.201.0.0/16
+	respond @from_isolated "Forbidden: sandbox and app networks cannot access the builder." 403
+
+	reverse_proxy web:3000
+}
+
+http://*.{$PREVIEW_DOMAIN:preview.localhost}:{$HTTP_PORT:8080} {
+	# Reject cross-sandbox or published-app traffic hitting preview proxy
+	@from_isolated remote_ip 10.200.0.0/16 10.201.0.0/16
+	respond @from_isolated "Forbidden" 403
+
+	# Validate first hostname label is lowercase DNS-safe before routing
+	@valid_preview header_regexp pv Host ^([a-z0-9](?:[a-z0-9-]*[a-z0-9])?)\.
+	handle @valid_preview {
+		# Exchange short-lived signed token for a host-only preview cookie
+		handle /__lf_auth {
+			rewrite * /api/preview/exchange
+			reverse_proxy web:3000 {
+				header_up X-Forwarded-Host {http.request.hostport}
+			}
+		}
+
+		# All other preview requests must pass forward_auth cookie verification
+		handle {
+			forward_auth web:3000 {
+				uri /api/preview/verify
+				copy_headers X-LocalForge-Project
+				header_up X-Forwarded-Host {http.request.hostport}
+			}
+			reverse_proxy lf-preview-{re.pv.1}:3000 {
+				header_up Host {http.request.hostport}
+			}
+		}
+	}
+
+	respond "Invalid preview host." 400
+}
+
+http://*.{$APPS_DOMAIN:apps.localhost}:{$HTTP_PORT:8080} {
+	# Reject requests originating from sandbox or other published-app networks
+	@from_isolated remote_ip 10.200.0.0/16 10.201.0.0/16
+	respond @from_isolated "Forbidden" 403
+
+	# Route strictly by validated lowercase DNS-safe first hostname label -> lf-app-<slug>:3000
+	@valid_app header_regexp app Host ^([a-z0-9](?:[a-z0-9-]*[a-z0-9])?)\.
+	handle @valid_app {
+		reverse_proxy lf-app-{re.app.1}:3000 {
+			header_up Host {http.request.hostport}
+		}
+	}
+
+	respond "Invalid app host." 400
+}

@@ -1,0 +1,4 @@
+# Admin-approved outbound domains for LocalForge sandboxes (one domain per line).
+# Prefix with a dot to include subdomains (e.g. .example.com).
+# Keep .invalid as a harmless non-routable entry when no external domains are allowed.
+.invalid
